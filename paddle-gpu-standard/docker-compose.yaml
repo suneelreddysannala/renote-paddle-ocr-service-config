@@ -1,0 +1,9 @@
+services:
+  paddle-ocr:
+    build: .
+    container_name: paddle-ocr
+    runtime: nvidia
+    ports:
+      - "8080:8080"
+    shm_size: "8gb"
+    restart: unless-stopped

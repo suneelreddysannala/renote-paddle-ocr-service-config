@@ -1,41 +1,149 @@
 services:
-  paddleocr-vl-api:
-    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:${API_IMAGE_TAG_SUFFIX}
-    container_name: paddleocr-vl-api
-    ports:
-      - 8080:8080
-    depends_on:
-      paddleocr-vlm-server:
-        condition: service_healthy
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["0"]
-              capabilities: [gpu]
-    # TODO: Allow using a regular user
-    user: root
-    restart: unless-stopped
-    environment:
-      - VLM_BACKEND=${VLM_BACKEND:-vllm}
-    command: /bin/bash -c "paddlex --serve --pipeline /home/paddleocr/pipeline_config_${VLM_BACKEND}.yaml"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
-
   paddleocr-vlm-server:
     image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-${VLM_BACKEND}-server:${VLM_IMAGE_TAG_SUFFIX}
     container_name: paddleocr-vlm-server
+    
+    # VLM server on port 8081 (internal 8080 mapped to host 8081)
+    ports:
+      - "8081:8080"
+    
     deploy:
       resources:
+        limits:
+          cpus: '8'
+          memory: 24G
         reservations:
+          cpus: '4'
+          memory: 12G
           devices:
             - driver: nvidia
               device_ids: ["0"]
               capabilities: [gpu]
-    # TODO: Allow using a regular user
+    
     user: root
     restart: unless-stopped
+    
+    environment:
+      # CUDA optimizations
+      - CUDA_LAUNCH_BLOCKING=0
+      - CUDA_CACHE_MAXSIZE=2147483648
+      - CUDA_VISIBLE_DEVICES=0
+      # Performance tuning
+      - OMP_NUM_THREADS=4
+      - MKL_NUM_THREADS=4
+      - NUMEXPR_NUM_THREADS=4
+      - OPENBLAS_NUM_THREADS=4
+      # Python optimizations
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+      # vLLM optimizations (NO FlashInfer - not available)
+      - VLLM_USE_MODELSCOPE=false
+      
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
       start_period: 300s
+    
+    # IPC and shared memory optimizations
+    ipc: host
+    shm_size: '4gb'
+    
+    # Security options for performance
+    security_opt:
+      - seccomp:unconfined
+    
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    
+    # Mount model cache volume AND performance tuning config
+    volumes:
+      - model_cache:/root/.cache
+      - ./vllm_config.yaml:/app/vllm_config.yaml:ro
+    
+    networks:
+      - paddleocr-network
+
+  paddleocr-vl-api:
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-vl:${API_IMAGE_TAG_SUFFIX}
+    container_name: paddleocr-vl-api
+    
+    # API on port 8080 (your main service endpoint)
+    ports:
+      - "8080:8080"
+    
+    depends_on:
+      paddleocr-vlm-server:
+        condition: service_healthy
+    
+    deploy:
+      resources:
+        limits:
+          cpus: '8'
+          memory: 16G
+        reservations:
+          cpus: '4'
+          memory: 8G
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    
+    user: root
+    restart: unless-stopped
+    
+    environment:
+      - VLM_BACKEND=${VLM_BACKEND:-vllm}
+      # Performance tuning environment variables
+      - OMP_NUM_THREADS=4
+      - MKL_NUM_THREADS=4
+      - NUMEXPR_NUM_THREADS=4
+      - OPENBLAS_NUM_THREADS=4
+      # CUDA optimizations
+      - CUDA_LAUNCH_BLOCKING=0
+      - CUDA_CACHE_MAXSIZE=2147483648
+      # Python optimizations
+      - PYTHONUNBUFFERED=1
+      - PYTHONDONTWRITEBYTECODE=1
+      
+    command: /bin/bash -c "paddlex --serve --pipeline /home/paddleocr/pipeline_config_${VLM_BACKEND}.yaml"
+    
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    # IPC and shared memory for faster inter-process communication
+    ipc: host
+    shm_size: '2gb'
+    
+    # Security options for performance
+    security_opt:
+      - seccomp:unconfined
+    
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    
+    # Mount custom pipeline config for performance tuning
+    volumes:
+      - ./pipeline_config_${VLM_BACKEND}.yaml:/home/paddleocr/pipeline_config_${VLM_BACKEND}.yaml:ro
+    
+    networks:
+      - paddleocr-network
+
+# Custom bridge network for optimized inter-container communication
+networks:
+  paddleocr-network:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: paddleocr0
+
+# Volume for model caching to avoid reloading models on restart
+volumes:
+  model_cache:
+    driver: local
